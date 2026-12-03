@@ -69,6 +69,7 @@ export function ChatWidget({ storeId }: { storeId: string }) {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [contextError, setContextError] = useState("");
+  const [branchLoading, setBranchLoading] = useState(false);
   const [sessionId, setSessionId] = useState("");
   const [view, setView] = useState<View>("chat");
   const [cartVisible, setCartVisible] = useState(false);
@@ -99,6 +100,31 @@ export function ChatWidget({ storeId }: { storeId: string }) {
   const isTicket = /ticket/i.test(businessType);
   const cartCount = cart.reduce((sum, line) => sum + line.quantity, 0);
   const catalog = vendor?.catalog || [];
+
+  const loadStoreContext = async (branchId?: string) => {
+    const query = branchId ? `?branch_id=${encodeURIComponent(branchId)}` : "";
+    const response = await fetch(`/api/webchat/${encodeURIComponent(storeId)}/context${query}`, { cache: "no-store" });
+    const result = await response.json();
+    if (!response.ok) throw new Error(errorText(result, "Unable to load store"));
+    const context = result.data;
+    return {
+      context,
+      vendor: {
+        vendorId: context.storeId,
+        vendorName: context.storeName,
+        businessType: context.businessType,
+        logo: context.logo,
+        description: context.description,
+        currency: context.currency,
+        fulfillmentModes: context.fulfillmentModes || [],
+        vendorDeliveryRates: context.vendorDeliveryRates || [],
+        branchId: context.branchId || null,
+        branchName: context.branchName || null,
+        branches: Array.isArray(context.branches) ? context.branches : [],
+        catalog: Array.isArray(context.catalog) ? context.catalog : [],
+      } satisfies VendorContext,
+    };
+  };
   const catalogPrice = (item: CatalogItem) => {
     const optionPrices = isTicket
       ? item.options?.tickets?.filter((ticket) => ticket.remaining > 0).map((ticket) => Number(ticket.price))
@@ -165,20 +191,9 @@ export function ChatWidget({ storeId }: { storeId: string }) {
   useEffect(() => {
     if (!storeId || !sessionId) return;
     let active = true;
-    fetch(`/api/webchat/${encodeURIComponent(storeId)}/context`, { cache: "no-store" })
-      .then(async (response) => {
-        const result = await response.json();
-        if (!response.ok) throw new Error(errorText(result, "Unable to load store"));
-        return result.data;
-      })
-      .then((context) => {
+    loadStoreContext()
+      .then(({ context, vendor: resolved }) => {
         if (!active) return;
-        const resolved: VendorContext = {
-          vendorId: context.storeId, vendorName: context.storeName, businessType: context.businessType,
-          logo: context.logo, description: context.description, currency: context.currency,
-          fulfillmentModes: context.fulfillmentModes || [], vendorDeliveryRates: context.vendorDeliveryRates || [],
-          catalog: Array.isArray(context.catalog) ? context.catalog : [],
-        };
         setVendor(resolved);
         setCustomer((current) => ({ ...current, country: context.country || "NG" }));
         setMessages([{ id: "welcome", role: "assistant", content: `Hello! Welcome to ${resolved.vendorName}. Ask me about products or the store, say “catalog” to browse, and complete your order right here in the chat.`, timestamp: Date.now(), vendorId: resolved.vendorId, actions: [{ id: "catalog", label: "Browse items" }] }]);
@@ -187,6 +202,36 @@ export function ChatWidget({ storeId }: { storeId: string }) {
       .catch((reason: unknown) => active && setContextError(reason instanceof Error ? reason.message : "Unable to load this store"));
     return () => { active = false; };
   }, [storeId, sessionId]);
+
+  const handleBranchChange = async (branchId: string) => {
+    if (!vendor || branchId === vendor.branchId || branchLoading) return;
+    if (cart.length && !window.confirm("Changing branch clears your current order because prices and availability can differ by location. Continue?")) return;
+    setBranchLoading(true);
+    setContextError("");
+    try {
+      const { context, vendor: resolved } = await loadStoreContext(branchId);
+      setVendor(resolved);
+      setCart([]);
+      setCartVisible(false);
+      setSelectedItem(null);
+      setSelectedOptionId("");
+      setSelectedVariant(null);
+      setSelectedAddOns({});
+      resetCheckoutForCartChange();
+      setCustomer((current) => ({ ...current, country: context.country || "NG" }));
+      setMessages((previous) => [...previous, {
+        id: `branch-${Date.now()}`,
+        role: "assistant",
+        content: `You’re now viewing ${resolved.branchName || "this branch"}. Its products, prices, and availability are shown in the catalog.`,
+        timestamp: Date.now(),
+        vendorId: resolved.vendorId,
+      }]);
+    } catch (reason) {
+      setContextError(reason instanceof Error ? reason.message : "Unable to load this branch");
+    } finally {
+      setBranchLoading(false);
+    }
+  };
 
   const checkPaymentStatus = async (reference: string, messageId?: string) => {
     if (!reference || !vendor || checkingPaymentReference) return;
@@ -236,7 +281,7 @@ export function ChatWidget({ storeId }: { storeId: string }) {
       if (/^(i want to order|start ordering|order now)$/i.test(message)) { cart.length ? showCart() : showCatalog(); return; }
       if (/^(checkout|place order|pay)$/i.test(message) && cart.length) { await beginCheckout(); return; }
       const history = messages.map(({ role, content }) => ({ role, content }));
-      const res = await fetch(`/api/webchat/${encodeURIComponent(storeId)}/messages`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message, sessionId, history }) });
+      const res = await fetch(`/api/webchat/${encodeURIComponent(storeId)}/messages`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message, sessionId, history, ...(vendor.branchId ? { branch_id: vendor.branchId } : {}) }) });
       const data = await res.json();
       if (!res.ok) throw new Error(errorText(data, "The assistant is temporarily unavailable."));
       const relatedItems = matchingCatalogItems(message, catalog).filter((item) => !isTicket || (item.options?.tickets || []).some((ticket) => ticket.remaining > 0));
@@ -303,7 +348,7 @@ export function ChatWidget({ storeId }: { storeId: string }) {
         });
         return { product_id: line.item.id, name: line.item.name, weight: 0, ...(portion ? { portion: [{ uid: portion.id, quantity: line.quantity }] } : {}), ...(bundle ? { bundleConfig: { uid: bundle.id, quantity: line.quantity } } : {}), ...(serving ? { servingType: serving.servingType, quantity_customizable: line.quantity } : {}), ...(addons.length ? { addOnGroup: addons } : {}) };
       }) : cart.map((line) => ({ product_id: line.item.id, name: line.item.name, price: Number(line.variant?.price ?? line.item.price ?? 0), quantity: line.quantity, weight: Number(line.item.weight || 0), ...(line.variant ? { variant: line.variant } : {}) }));
-      const payload = { store_id: storeId, items, total_amount: Math.max(1, subtotal), total_items: cartCount, payment_method: paymentMethod || "paystack", delivery_method: deliveryMethod, customer_info: { ...customer, name: customer.name.trim() }, notes: "WebChat order" };
+      const payload = { store_id: storeId, ...(vendor.branchId ? { branch_id: vendor.branchId } : {}), items, total_amount: Math.max(1, subtotal), total_items: cartCount, payment_method: paymentMethod || "paystack", delivery_method: deliveryMethod, customer_info: { ...customer, name: customer.name.trim() }, notes: "WebChat order" };
       const action = isFood ? "food-quote" : "retail-quote";
       const response = await fetch(`/api/webchat/${encodeURIComponent(storeId)}/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
       const result = await response.json();
@@ -393,11 +438,11 @@ export function ChatWidget({ storeId }: { storeId: string }) {
             });
             return { product_id: item.id, name: item.name, weight: 0, ...(item.image ? { image: item.image } : {}), ...(portion ? { portion: [{ uid: portion.id, quantity: line.quantity }] } : {}), ...(bundle ? { bundleConfig: { uid: bundle.id, quantity: line.quantity } } : {}), ...(serving ? { servingType: serving.servingType, quantity_customizable: line.quantity } : {}), ...(addOnGroup.length ? { addOnGroup } : {}) };
           });
-          payload = { store_id: storeId, items, total_amount: Math.max(1, subtotal), total_items: cartCount, payment_method: paymentMethod, delivery_method: deliveryMethod || "vendor", customer_info: customerInfo, notes: "WebChat order", checkout_session_id: checkoutSessionId, ...quoteFields, ...(deliveryRateId ? { delivery_rate: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId) ? { id: deliveryRateId, location: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId)!.location, fee: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId)!.rate } : undefined } : {}) };
+          payload = { store_id: storeId, ...(vendor.branchId ? { branch_id: vendor.branchId } : {}), items, total_amount: Math.max(1, subtotal), total_items: cartCount, payment_method: paymentMethod, delivery_method: deliveryMethod || "vendor", customer_info: customerInfo, notes: "WebChat order", checkout_session_id: checkoutSessionId, ...quoteFields, ...(deliveryRateId ? { delivery_rate: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId) ? { id: deliveryRateId, location: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId)!.location, fee: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId)!.rate } : undefined } : {}) };
           action = "food-order";
         } else {
           const items = cart.map((line) => ({ product_id: line.item.id, name: line.item.name, price: Number(line.variant?.price ?? line.item.price ?? 0), quantity: line.quantity, weight: Number(line.item.weight || 0), ...(line.item.image ? { image: line.item.image } : {}), ...(line.variant ? { variant: line.variant } : {}) }));
-          payload = { store_id: storeId, items, total_amount: Math.max(1, subtotal), total_items: cartCount, payment_method: paymentMethod, delivery_method: deliveryMethod || "vendor", customer_info: customerInfo, notes: "WebChat order", checkout_session_id: checkoutSessionId, ...quoteFields, ...(deliveryRateId ? { delivery_rate: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId) ? { id: deliveryRateId, location: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId)!.location, fee: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId)!.rate } : undefined } : {}) };
+          payload = { store_id: storeId, ...(vendor.branchId ? { branch_id: vendor.branchId } : {}), items, total_amount: Math.max(1, subtotal), total_items: cartCount, payment_method: paymentMethod, delivery_method: deliveryMethod || "vendor", customer_info: customerInfo, notes: "WebChat order", checkout_session_id: checkoutSessionId, ...quoteFields, ...(deliveryRateId ? { delivery_rate: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId) ? { id: deliveryRateId, location: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId)!.location, fee: vendor.vendorDeliveryRates.find((rate) => rate.id === deliveryRateId)!.rate } : undefined } : {}) };
           action = "retail-order";
         }
       }
@@ -439,7 +484,13 @@ export function ChatWidget({ storeId }: { storeId: string }) {
           {vendor?.logo ? <img src={vendor.logo} alt="" className="h-10 w-10 rounded-full bg-white object-cover ring-2 ring-white" /> : <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-sm font-semibold text-[#3BA65A]">{vendor?.vendorName?.slice(0, 1).toUpperCase() || "S"}</div>}
           <div className="min-w-0"><h2 className="truncate text-base font-semibold text-white">{vendor?.vendorName || "Swiftree Store"}</h2><p className="text-xs text-white/80">{businessType}</p></div>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex min-w-0 items-center justify-end gap-1">
+          {vendor && vendor.branches.length > 1 && <label className="min-w-0 max-w-44 text-xs text-white sm:max-w-60">
+            <span className="sr-only">Select store branch</span>
+            <select aria-label="Select store branch" value={vendor.branchId || ""} disabled={branchLoading} onChange={(event) => void handleBranchChange(event.target.value)} className="max-w-full rounded-md border border-white/50 bg-white px-2 py-2 text-xs font-medium text-gray-800 disabled:opacity-60">
+              {vendor.branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}{branch.isDefaultOnline ? " (Default)" : ""}</option>)}
+            </select>
+          </label>}
           <button onClick={showCatalog} aria-label="Browse store items in chat" title="Browse items" className="rounded-lg p-2 text-white hover:bg-white/15"><ShoppingBag size={19} /></button>
           <button onClick={showCart} aria-label={`Review order, ${cartCount} items`} title="Review order" className="relative rounded-lg p-2 text-white hover:bg-white/15"><ShoppingCart size={19} />{cartCount > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-white px-1 text-center text-[10px] font-bold text-green-700">{cartCount}</span>}</button>
         </div>
@@ -447,6 +498,7 @@ export function ChatWidget({ storeId }: { storeId: string }) {
 
       <main className="flex-1 overflow-y-auto p-4 sm:p-6">
         <div className="mx-auto max-w-3xl space-y-4">
+          {vendor?.branchName && <p className="text-xs text-gray-500">Ordering from {vendor.branchName}</p>}
           {contextError && <p role="alert" className="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{contextError}</p>}
 
           {messages.map((msg) => <div key={msg.id} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}><div className={`${msg.catalogItems ? "w-full" : "max-w-[85%]"} rounded-xl px-4 py-3 text-sm shadow-sm ${msg.role === "user" ? "bg-primary text-primary-foreground" : "bg-white text-gray-900"}`}>

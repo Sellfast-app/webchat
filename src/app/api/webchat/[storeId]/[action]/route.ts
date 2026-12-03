@@ -7,6 +7,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 async function proxy(request: Request, context: { params: Promise<{ storeId: string; action: string }> }, method: "GET" | "POST") {
   const { storeId, action } = await context.params;
   if (!UUID.test(storeId)) return NextResponse.json({ message: "Invalid store id" }, { status: 400 });
+  const requestUrl = new URL(request.url);
+  const requestedBranchId = requestUrl.searchParams.get("branch_id");
+  if (requestedBranchId && !UUID.test(requestedBranchId)) return NextResponse.json({ message: "Invalid branch id" }, { status: 400 });
   const paths: Record<string, { path: string; requiresSecret?: boolean }> = {
     context: { path: `webchat/${encodeURIComponent(storeId)}/context` },
     messages: { path: `webchat/${encodeURIComponent(storeId)}/messages` },
@@ -45,7 +48,9 @@ async function proxy(request: Request, context: { params: Promise<{ storeId: str
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(parsed);
     }
-    const response = await fetch(`${API_BASE}/api/${target.path}`, {
+    const upstreamUrl = new URL(`${API_BASE}/api/${target.path}`);
+    if (method === "GET" && action === "context" && requestedBranchId) upstreamUrl.searchParams.set("branch_id", requestedBranchId);
+    const response = await fetch(upstreamUrl, {
       method,
       ...(method === "POST" ? { headers, body } : {}),
       cache: "no-store",

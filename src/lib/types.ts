@@ -23,6 +23,9 @@ export interface VendorContext {
   currency: string;
   fulfillmentModes: string[];
   vendorDeliveryRates: Array<{ id: string; location: string; rate: number }>;
+  branchId: string | null;
+  branchName: string | null;
+  branches: Array<{ id: string; name: string; address?: string; isDefaultOnline?: boolean }>;
   catalog: CatalogItem[];
 }
 
