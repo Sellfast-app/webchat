@@ -7,6 +7,9 @@ export interface ChatMessage {
   imageUrl?: string;
   sources?: Array<{ title: string; url: string }>;
   catalogItems?: CatalogItem[];
+  actions?: Array<{ id: "catalog" | "cart" | "checkout"; label: string }>;
+  paymentUrl?: string;
+  paymentProvider?: string;
 }
 
 export interface VendorContext {

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Image as ImageIcon, Loader2, MessageCircle, Minus, Plus, Send, ShoppingBag, X } from "lucide-react";
+import { Image as ImageIcon, Loader2, Minus, Plus, Send, ShoppingBag, ShoppingCart, X } from "lucide-react";
 import { CatalogItem, ChatMessage, VendorContext } from "@/lib/types";
 
 type CartLine = {
@@ -16,7 +16,7 @@ type CartLine = {
 type Customer = { name: string; email: string; phone: string; address: string; city: string; state: string; post_code: string; country: string };
 type PaymentMethod = { id: string; name?: string; label?: string; available?: boolean };
 type DeliveryOption = { name?: string; fee?: number; rate_card_id?: string | number; service_code?: string; id?: string; [key: string]: unknown };
-type View = "chat" | "catalog" | "cart" | "checkout" | "complete";
+type View = "chat" | "checkout";
 
 function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -67,6 +67,7 @@ export function ChatWidget({ storeId }: { storeId: string }) {
   const [contextError, setContextError] = useState("");
   const [sessionId, setSessionId] = useState("");
   const [view, setView] = useState<View>("chat");
+  const [cartVisible, setCartVisible] = useState(false);
   const [cart, setCart] = useState<CartLine[]>([]);
   const [selectedItem, setSelectedItem] = useState<CatalogItem | null>(null);
   const [selectedOptionId, setSelectedOptionId] = useState("");
@@ -122,7 +123,29 @@ export function ChatWidget({ storeId }: { storeId: string }) {
     return sum + unit * line.quantity;
   }, 0), [cart, isFood, isTicket]);
 
-  useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, view]);
+  const showCatalog = () => {
+    if (!vendor) return;
+    setView("chat");
+    const availableItems = catalog.filter((item) => !isTicket || (item.options?.tickets || []).some((ticket) => ticket.remaining > 0));
+    setMessages((previous) => [...previous, {
+      id: `catalog-${Date.now()}`, role: "assistant",
+      content: availableItems.length ? `Here’s what ${vendor.vendorName} currently has available. Choose an item to add it to your order.` : "There are no items available in the store right now.",
+      timestamp: Date.now(), vendorId: vendor.vendorId, catalogItems: availableItems,
+    }]);
+  };
+
+  const showCart = () => {
+    if (!vendor) return;
+    setView("chat");
+    setCartVisible(true);
+    if (!cart.length) {
+      setMessages((previous) => [...previous, { id: `cart-${Date.now()}`, role: "assistant", content: "Your order is empty. Browse the catalog to choose something.", timestamp: Date.now(), vendorId: vendor.vendorId, actions: [{ id: "catalog", label: "Browse catalog" }] }]);
+      return;
+    }
+    setMessages((previous) => [...previous, { id: `cart-${Date.now()}`, role: "assistant", content: `Review your order below. Items subtotal: ${money(subtotal, vendor.currency)}. Delivery and applicable fees are confirmed at checkout.`, timestamp: Date.now(), vendorId: vendor.vendorId }]);
+  };
+
+  useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, view, selectedItem, cartVisible]);
 
   useEffect(() => {
     if (!storeId) { setContextError("This chat link is missing its store reference."); return; }
@@ -152,7 +175,7 @@ export function ChatWidget({ storeId }: { storeId: string }) {
         };
         setVendor(resolved);
         setCustomer((current) => ({ ...current, country: context.country || "NG" }));
-        setMessages([{ id: "welcome", role: "assistant", content: `Hello! Welcome to ${resolved.vendorName}. Ask me about the store, or browse the catalog to place an order.`, timestamp: Date.now(), vendorId: resolved.vendorId }]);
+        setMessages([{ id: "welcome", role: "assistant", content: `Hello! Welcome to ${resolved.vendorName}. Ask me about products or the store, say “catalog” to browse, and complete your order right here in the chat.`, timestamp: Date.now(), vendorId: resolved.vendorId, actions: [{ id: "catalog", label: "Browse items" }] }]);
         void fetch(`/api/webchat/${encodeURIComponent(storeId)}/events`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sessionId }) });
       })
       .catch((reason: unknown) => active && setContextError(reason instanceof Error ? reason.message : "Unable to load this store"));
@@ -166,14 +189,12 @@ export function ChatWidget({ storeId }: { storeId: string }) {
     setInput(""); setLoading(true);
     try {
       if (isCatalogRequest(message)) {
-        const availableItems = catalog.filter((item) => !isTicket || (item.options?.tickets || []).some((ticket) => ticket.remaining > 0));
-        setMessages((prev) => [...prev, {
-          id: (Date.now() + 1).toString(), role: "assistant",
-          content: availableItems.length ? `Here’s what ${vendor.vendorName} currently has available. Choose an item to see its options and add it to your cart.` : "There are no items available in the store right now.",
-          timestamp: Date.now() + 1, vendorId: vendor.vendorId, catalogItems: availableItems,
-        }]);
+        showCatalog();
         return;
       }
+      if (/^(cart|show cart|view cart|order summary)$/i.test(message)) { showCart(); return; }
+      if (/^(i want to order|start ordering|order now)$/i.test(message)) { cart.length ? showCart() : showCatalog(); return; }
+      if (/^(checkout|place order|pay)$/i.test(message) && cart.length) { await beginCheckout(); return; }
       const history = messages.map(({ role, content }) => ({ role, content }));
       const res = await fetch(`/api/webchat/${encodeURIComponent(storeId)}/messages`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message, sessionId, history }) });
       const data = await res.json();
@@ -204,12 +225,20 @@ export function ChatWidget({ storeId }: { storeId: string }) {
     if (!isFood && !isTicket && Array.isArray(options?.variants) && options.variants.length && !selectedVariant) return;
     if (isTicket && Number(options?.tickets?.find((ticket) => ticket.id === selectedOptionId)?.remaining || 0) < quantity) return;
     const attendeeNames = isTicket ? Array.from({ length: quantity }, () => "") : [];
-    setCart((previous) => [...previous, { item: selectedItem, quantity, optionId: selectedOptionId || undefined, variant: selectedVariant || undefined, addOns: selectedAddOns, attendeeNames }]);
-    setCheckoutSessionId("");
+    const productName = selectedItem.name;
+    const optionName = isTicket ? options?.tickets?.find((ticket) => ticket.id === selectedOptionId)?.name
+      : isFood ? [...(options?.portions || []), ...(options?.bundles || []), ...(options?.servingPrices || []).map((entry) => ({ id: entry.servingType, name: entry.servingType, price: entry.price }))].find((entry) => entry.id === selectedOptionId)?.name
+      : selectedVariant ? Object.entries(selectedVariant).filter(([key, value]) => key !== "price" && value != null && typeof value !== "object").map(([, value]) => String(value)).join(" / ") : "";
+    setCart((previous) => [...previous, { item: selectedItem, quantity, optionId: selectedOptionId || undefined, optionName, variant: selectedVariant || undefined, addOns: selectedAddOns, attendeeNames }]);
+    resetCheckoutForCartChange();
     setSelectedItem(null);
+    setMessages((previous) => [...previous, { id: `added-${Date.now()}`, role: "assistant", content: `Added ${quantity} × ${productName}${optionName ? ` (${optionName})` : ""} to your order.`, timestamp: Date.now(), vendorId: vendor?.vendorId || storeId, actions: [{ id: "catalog", label: "Add more items" }, { id: "cart", label: "Review order" }, { id: "checkout", label: "Checkout" }] }]);
   };
 
-  const updateQuantity = (index: number, value: number) => { setCheckoutSessionId(""); setCart((previous) => previous.map((line, i) => i === index ? { ...line, quantity: Math.max(1, Math.min(20, value)), attendeeNames: isTicket ? Array.from({ length: Math.max(1, Math.min(20, value)) }, (_, n) => line.attendeeNames[n] || "") : line.attendeeNames } : line)); };
+  const resetCheckoutForCartChange = () => {
+    setCheckoutSessionId(""); setCheckoutError(""); setPreviewPricing(null); setDeliveryOptions([]); setDeliveryOptionIndex(""); setFoodOrderKey(""); setDeliveryRateId(""); setView("chat");
+  };
+  const updateQuantity = (index: number, value: number) => { resetCheckoutForCartChange(); setCart((previous) => previous.map((line, i) => i === index ? { ...line, quantity: Math.max(1, Math.min(20, value)), attendeeNames: isTicket ? Array.from({ length: Math.max(1, Math.min(20, value)) }, (_, n) => line.attendeeNames[n] || "") : line.attendeeNames } : line)); };
   const updateCustomer = (field: keyof Customer, value: string) => setCustomer((previous) => ({ ...previous, [field]: value }));
   const needsCheckoutPreview = !isTicket && Boolean(deliveryMethod);
   const needsCourierQuote = needsCheckoutPreview && !["vendor", "pickup"].includes(deliveryMethod);
@@ -252,6 +281,10 @@ export function ChatWidget({ storeId }: { storeId: string }) {
   };
 
   const beginCheckout = async () => {
+    if (!cart.length) {
+      setMessages((previous) => [...previous, { id: `checkout-empty-${Date.now()}`, role: "assistant", content: "Add an item to your order before checkout.", timestamp: Date.now(), vendorId: vendor?.vendorId || storeId, actions: [{ id: "catalog", label: "Browse catalog" }] }]);
+      return;
+    }
     setCheckoutError(""); setCheckoutLoading(true);
     try {
       let methods: PaymentMethod[] = [];
@@ -271,7 +304,9 @@ export function ChatWidget({ storeId }: { storeId: string }) {
       const firstDelivery = modes.find((mode) => ["vendor", "pickup", "gig", "sendbox", "relay"].includes(mode)) || "vendor";
       setDeliveryMethod(firstDelivery);
       setDeliveryRateId(""); setDeliveryOptions([]); setDeliveryOptionIndex(""); setFoodOrderKey("");
+      setCartVisible(false);
       setView("checkout");
+      setMessages((previous) => [...previous, { id: `checkout-${Date.now()}`, role: "assistant", content: "Let’s complete your order here. Add your details below, choose delivery or pickup, then select one of this store’s enabled payment methods to get its secure payment link.", timestamp: Date.now(), vendorId: vendor?.vendorId || storeId }]);
     } catch (reason) { setCheckoutError(reason instanceof Error ? reason.message : "Unable to start checkout"); }
     finally { setCheckoutLoading(false); }
   };
@@ -333,10 +368,15 @@ export function ChatWidget({ storeId }: { storeId: string }) {
       const data = result.data || {};
       const paymentUrl = data.payment?.authorization_url || data.transaction?.meta_data?.authorization_url || data.payment_url || data.authorization_url;
       const order = data.order || data;
-      if (paymentUrl) { window.location.assign(paymentUrl); return; }
       const noPaymentDue = Number(order.order_total ?? order.total_amount ?? data.total_amount ?? 0) === 0 || order.payment_status === "free";
-      setMessages((previous) => [...previous, { id: `order-${Date.now()}`, role: "assistant", content: `Your order${order.order_number ? ` ${order.order_number}` : ""} has been created. ${noPaymentDue ? "No payment is due." : "Payment has not been confirmed yet. Contact the store if you do not receive a payment link."}`, timestamp: Date.now(), vendorId: vendor.vendorId }]);
-      setCart([]); setView("complete");
+      const orderLabel = order.order_number ? ` ${order.order_number}` : "";
+      const message = paymentUrl
+        ? `Your order${orderLabel} is ready. Continue to ${paymentMethods.find((method) => method.id === paymentMethod)?.name || paymentMethod} to pay securely. Your order is not confirmed as paid until the provider verifies payment.`
+        : noPaymentDue
+          ? `Your order${orderLabel} has been placed. No payment is due.`
+          : `Your order${orderLabel} was created, but the payment provider did not return a checkout link. Please contact the store before retrying so you do not create a duplicate order.`;
+      setMessages((previous) => [...previous, { id: `order-${Date.now()}`, role: "assistant", content: message, timestamp: Date.now(), vendorId: vendor.vendorId, ...(paymentUrl ? { paymentUrl, paymentProvider: paymentMethods.find((method) => method.id === paymentMethod)?.name || paymentMethod } : {}), actions: [{ id: "catalog", label: "Browse more items" }] }]);
+      setCart([]); setCartVisible(false); setCheckoutSessionId(""); setView("chat");
     } catch (reason) { setCheckoutError(reason instanceof Error ? reason.message : "Order could not be created. Check the details and try again."); }
     finally { setCheckoutLoading(false); }
   };
@@ -357,9 +397,8 @@ export function ChatWidget({ storeId }: { storeId: string }) {
           <div className="min-w-0"><h2 className="truncate text-base font-semibold text-white">{vendor?.vendorName || "Swiftree Store"}</h2><p className="text-xs text-white/80">{businessType}</p></div>
         </div>
         <div className="flex items-center gap-1">
-          <button onClick={() => setView("chat")} aria-label="Chat" title="Chat" className="rounded-lg p-2 text-white hover:bg-white/15"><MessageCircle size={19} /></button>
-          <button onClick={() => setView("catalog")} aria-label="Browse catalog" title="Browse catalog" className="rounded-lg p-2 text-white hover:bg-white/15"><ShoppingBag size={19} /></button>
-          <button onClick={() => setView("cart")} aria-label={`Cart, ${cartCount} items`} title={`Cart, ${cartCount} items`} className="relative rounded-lg p-2 text-white hover:bg-white/15"><ShoppingBag size={19} />{cartCount > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-white px-1 text-center text-[10px] font-bold text-green-700">{cartCount}</span>}</button>
+          <button onClick={showCatalog} aria-label="Browse store items in chat" title="Browse items" className="rounded-lg p-2 text-white hover:bg-white/15"><ShoppingBag size={19} /></button>
+          <button onClick={showCart} aria-label={`Review order, ${cartCount} items`} title="Review order" className="relative rounded-lg p-2 text-white hover:bg-white/15"><ShoppingCart size={19} />{cartCount > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-white px-1 text-center text-[10px] font-bold text-green-700">{cartCount}</span>}</button>
         </div>
       </header>
 
@@ -367,29 +406,40 @@ export function ChatWidget({ storeId }: { storeId: string }) {
         <div className="mx-auto max-w-3xl space-y-4">
           {contextError && <p role="alert" className="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{contextError}</p>}
 
-          {view === "chat" && <>
-            {messages.map((msg) => <div key={msg.id} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}><div className={`${msg.catalogItems ? "w-full" : "max-w-[85%]"} rounded-xl px-4 py-3 text-sm shadow-sm ${msg.role === "user" ? "bg-primary text-primary-foreground" : "bg-white text-gray-900"}`}>
+          {messages.map((msg) => <div key={msg.id} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}><div className={`${msg.catalogItems ? "w-full" : "max-w-[85%]"} rounded-xl px-4 py-3 text-sm shadow-sm ${msg.role === "user" ? "bg-primary text-primary-foreground" : "bg-white text-gray-900"}`}>
               {msg.content !== "[image]" && <span className="whitespace-pre-wrap">{msg.content}</span>}
               {msg.catalogItems?.length ? <div className="mt-3 grid gap-3 sm:grid-cols-2">{msg.catalogItems.map((item) => <article key={item.id} className="overflow-hidden rounded-lg border border-gray-200 bg-white">
                 {item.image ? <img src={item.image} alt={item.name} loading="lazy" className="h-36 w-full object-cover" /> : <div className="flex h-28 items-center justify-center bg-gray-100 text-gray-400"><ImageIcon size={28} aria-hidden="true" /></div>}
-                <div className="p-3"><h3 className="font-semibold text-gray-900">{item.name}</h3>{item.description && <p className="mt-1 line-clamp-2 text-xs text-gray-600">{item.description}</p>}<p className="mt-2 font-semibold text-gray-900">{catalogPrice(item)}</p><button onClick={() => { openItem(item); setView("chat"); }} className="mt-3 w-full rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground">{isTicket ? "Choose tickets" : isFood || item.options?.variants?.length ? "Choose options" : "Add to cart"}</button></div>
+                <div className="p-3"><h3 className="font-semibold text-gray-900">{item.name}</h3>{item.description && <p className="mt-1 line-clamp-2 text-xs text-gray-600">{item.description}</p>}<p className="mt-2 font-semibold text-gray-900">{catalogPrice(item)}</p><button onClick={() => { openItem(item); setCartVisible(false); }} className="mt-3 w-full rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground">{isTicket ? "Choose tickets" : isFood || item.options?.variants?.length ? "Choose options" : "Add to order"}</button></div>
               </article>)}</div> : null}
               {msg.sources?.length ? <div className="mt-3 border-t border-gray-100 pt-2"><p className="mb-1 text-[10px] font-medium text-gray-500">Sources</p><ul className="space-y-1">{msg.sources.map((source) => <li key={source.url}><a href={source.url} target="_blank" rel="noreferrer" className="text-xs text-primary underline">{source.title}</a></li>)}</ul></div> : null}
+              {msg.paymentUrl && <a href={msg.paymentUrl} target="_blank" rel="noreferrer" className="mt-3 flex w-full items-center justify-center rounded-md bg-primary px-4 py-3 font-semibold text-primary-foreground">Pay securely with {msg.paymentProvider || "payment provider"}</a>}
+              {msg.actions?.length ? <div className="mt-3 flex flex-wrap gap-2">{msg.actions.map((action) => <button key={action.id} onClick={() => action.id === "catalog" ? showCatalog() : action.id === "cart" ? showCart() : void beginCheckout()} className="rounded-md border border-primary px-3 py-2 text-xs font-semibold text-primary hover:bg-primary/5">{action.label}</button>)}</div> : null}
               <div className={`mt-2 text-[10px] ${msg.role === "user" ? "text-primary-foreground/70" : "text-gray-400"}`}>{formatTime(msg.timestamp)}</div>
             </div></div>)}
-            {loading && <div className="flex justify-start"><div className="rounded-xl bg-white px-4 py-3 shadow"><Loader2 className="h-5 w-5 animate-spin text-gray-400" /></div></div>}
-            {!messages.length && !contextError && <p className="text-sm text-gray-500">Loading this store...</p>}
-          </>}
+          {loading && <div className="flex justify-start"><div className="rounded-xl bg-white px-4 py-3 shadow"><Loader2 className="h-5 w-5 animate-spin text-gray-400" /></div></div>}
+          {!messages.length && !contextError && <p className="text-sm text-gray-500">Loading this store...</p>}
 
-          {view === "catalog" && <section><div className="mb-4 flex items-center justify-between"><h1 className="text-lg font-semibold">{isFood ? "Menu" : isTicket ? "Events" : "Products"}</h1><button onClick={() => setView("chat")} title="Close catalog" aria-label="Close catalog" className="rounded p-2 text-gray-600 hover:bg-gray-200"><X size={18} /></button></div>
-            {catalog.length === 0 ? <p className="py-12 text-center text-sm text-gray-500">No items are currently available.</p> : <div className="grid gap-3 sm:grid-cols-2">{catalog.map((item) => <article key={item.id} className="overflow-hidden rounded-lg border border-gray-200 bg-white">{item.image && <img src={item.image} alt="" className="h-36 w-full object-cover" />}<div className="p-3"><h2 className="font-medium">{item.name}</h2>{item.description && <p className="mt-1 line-clamp-2 text-xs text-gray-600">{item.description}</p>}<p className="mt-2 text-sm font-semibold">{isTicket ? `${item.options?.tickets?.length || 0} ticket types` : isFood ? `${item.options?.portions?.length || item.options?.bundles?.length || 1} options` : money(Number(item.price || 0), vendor?.currency || "NGN")}</p><button onClick={() => openItem(item)} className="mt-3 w-full rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground">{isTicket ? "Choose tickets" : isFood ? "Choose options" : "Add to cart"}</button></div></article>)}</div>}
+          {selectedItem && <section className="ml-0 max-w-2xl rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
+            <div className="mb-3 flex items-center justify-between"><div><p className="text-xs font-medium uppercase text-gray-500">Choose item options</p><h2 className="mt-1 font-semibold text-gray-900">{selectedItem.name}</h2></div><button onClick={() => setSelectedItem(null)} aria-label="Close item options" className="rounded p-2 text-gray-500 hover:bg-gray-100"><X size={18} /></button></div>
+            {selectedItem.image && <img src={selectedItem.image} alt={selectedItem.name} className="mb-3 h-40 w-full rounded-lg object-cover" />}
+            {selectedItem.description && <p className="mb-4 text-sm text-gray-600">{selectedItem.description}</p>}
+            {isFood && <label className="mb-4 block text-sm font-medium">Choose an option<select value={selectedOptionId} onChange={(event) => setSelectedOptionId(event.target.value)} className="mt-1 w-full rounded border p-2"><option value="">Select</option>{selectedItem.options?.portions?.map((option) => <option key={option.id} value={option.id}>{option.name} · {money(option.price, vendor?.currency || "NGN")}</option>)}{selectedItem.options?.bundles?.map((option) => <option key={option.id} value={option.id}>{option.name} · {money(option.price, vendor?.currency || "NGN")}</option>)}{selectedItem.options?.servingPrices?.map((option) => <option key={option.servingType} value={option.servingType}>{option.servingType} · {money(option.price, vendor?.currency || "NGN")}</option>)}</select></label>}
+            {isTicket && <label className="mb-4 block text-sm font-medium">Ticket type<select value={selectedOptionId} onChange={(event) => setSelectedOptionId(event.target.value)} className="mt-1 w-full rounded border p-2"><option value="">Select ticket type</option>{selectedItem.options?.tickets?.filter((ticket) => ticket.remaining > 0).map((ticket) => <option key={ticket.id} value={ticket.id}>{ticket.name} · {money(ticket.price, vendor?.currency || "NGN")} · {ticket.remaining} left</option>)}</select></label>}
+            {!isFood && !isTicket && Array.isArray(selectedItem.options?.variants) && selectedItem.options.variants.length > 0 && <label className="mb-4 block text-sm font-medium">Choose variant<select value={selectedItem.options.variants.indexOf(selectedVariant || {})} onChange={(event) => setSelectedVariant(selectedItem.options?.variants?.[Number(event.target.value)] || null)} className="mt-1 w-full rounded border p-2">{selectedItem.options.variants.map((variant, index) => { const label = Object.entries(variant).filter(([key, value]) => key !== "price" && value != null && typeof value !== "object").map(([key, value]) => `${key}: ${String(value)}`).join(" · "); return <option key={index} value={index}>{label || `Option ${index + 1}`}{variant.price != null ? ` · ${money(Number(variant.price), vendor?.currency || "NGN")}` : ""}</option>; })}</select></label>}
+            {isFood && selectedItem.options?.addOns?.map((group) => <fieldset key={group.name} className="mb-4"><legend className="mb-2 text-sm font-medium">{group.name}{group.required ? " (required)" : ""}</legend>{group.options.map((option) => <label key={option.id} className="flex items-center gap-2 py-1 text-sm"><input type={group.selection === "multiple" ? "checkbox" : "radio"} name={`${selectedItem.id}-${group.name}`} checked={(selectedAddOns[group.name] || []).includes(option.id)} onChange={() => setSelectedAddOns((previous) => ({ ...previous, [group.name]: group.selection === "multiple" ? (previous[group.name] || []).includes(option.id) ? previous[group.name].filter((id) => id !== option.id) : [...(previous[group.name] || []), option.id] : [option.id] }))} />{option.name}{option.price ? ` · ${money(option.price, vendor?.currency || "NGN")}` : ""}</label>)}</fieldset>)}
+            <label className="mb-4 block text-sm font-medium">Quantity<input type="number" min={1} max={20} value={quantity} onChange={(event) => setQuantity(Math.max(1, Math.min(20, Number(event.target.value) || 1)))} className="mt-1 w-full rounded border p-2" /></label>
+            <button onClick={addSelectedItem} disabled={Boolean(isFood && selectedItem.options?.addOns?.some((group) => group.required && !(selectedAddOns[group.name]?.length)))} className="w-full rounded-md bg-primary px-4 py-3 font-medium text-primary-foreground disabled:opacity-50">Add to order</button>
           </section>}
 
-          {view === "cart" && <section><div className="mb-4 flex items-center justify-between"><h1 className="text-lg font-semibold">Your cart</h1><button onClick={() => setView("catalog")} className="text-sm font-medium text-green-700">Continue browsing</button></div>
-            {!cart.length ? <p className="py-12 text-center text-sm text-gray-500">Your cart is empty.</p> : <div className="space-y-3">{cart.map((line, index) => <div key={`${line.item.id}-${index}`} className="flex items-center gap-3 rounded-lg border bg-white p-3">{line.item.image && <img src={line.item.image} alt="" className="h-14 w-14 rounded object-cover" />}<div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{line.item.name}</p><p className="text-xs text-gray-500">{line.optionName || line.item.options?.tickets?.find((ticket) => ticket.id === line.optionId)?.name || ""}</p></div><div className="flex items-center gap-2"><button onClick={() => updateQuantity(index, line.quantity - 1)} aria-label="Decrease quantity" className="rounded border p-1"><Minus size={14} /></button><span className="w-5 text-center text-sm">{line.quantity}</span><button onClick={() => updateQuantity(index, line.quantity + 1)} aria-label="Increase quantity" className="rounded border p-1"><Plus size={14} /></button></div><button onClick={() => { setCheckoutSessionId(""); setCart((previous) => previous.filter((_, i) => i !== index)); }} title="Remove item" aria-label="Remove item" className="p-1 text-gray-500"><X size={16} /></button></div>)}<div className="flex justify-between border-t py-3 font-semibold"><span>Estimated subtotal</span><span>{money(subtotal, vendor?.currency || "NGN")}</span></div><button disabled={checkoutLoading} onClick={goToCheckout} className="w-full rounded-md bg-primary px-4 py-3 font-medium text-primary-foreground disabled:opacity-60">{checkoutLoading ? "Preparing checkout..." : "Continue to checkout"}</button></div>}
+          {cartVisible && cart.length > 0 && <section className="max-w-2xl rounded-xl border border-gray-200 bg-white p-4 shadow-sm"><div className="mb-3 flex items-center justify-between"><div><p className="text-xs font-medium uppercase text-gray-500">Order review</p><h2 className="mt-1 text-lg font-semibold">Your order</h2></div><button onClick={() => setCartVisible(false)} aria-label="Close order review" className="rounded p-2 text-gray-500 hover:bg-gray-100"><X size={18} /></button></div>
+            <div className="space-y-3">{cart.map((line, index) => <div key={`${line.item.id}-${index}`} className="flex items-center gap-3 rounded-lg border border-gray-100 p-3">{line.item.image ? <img src={line.item.image} alt={line.item.name} className="h-12 w-12 rounded object-cover" /> : <div className="flex h-12 w-12 items-center justify-center rounded bg-gray-100 text-gray-400"><ImageIcon size={18} /></div>}<div className="min-w-0 flex-1"><p className="font-medium">{line.item.name}</p><p className="text-xs text-gray-500">{line.optionName || "Standard option"}</p></div><div className="flex items-center gap-2"><button onClick={() => updateQuantity(index, line.quantity - 1)} aria-label="Decrease quantity" className="rounded border p-1"><Minus size={14} /></button><span className="w-5 text-center text-sm">{line.quantity}</span><button onClick={() => updateQuantity(index, line.quantity + 1)} aria-label="Increase quantity" className="rounded border p-1"><Plus size={14} /></button></div><button onClick={() => { resetCheckoutForCartChange(); setCart((previous) => previous.filter((_, i) => i !== index)); }} title="Remove item" aria-label="Remove item" className="p-1 text-gray-500"><X size={16} /></button></div>)}
+              <div className="flex justify-between border-t pt-3 font-semibold"><span>Items subtotal</span><span>{money(subtotal, vendor?.currency || "NGN")}</span></div>
+              <div className="flex flex-wrap gap-2"><button onClick={showCatalog} className="rounded-md border px-3 py-2 text-sm font-medium">Add more items</button><button disabled={checkoutLoading} onClick={goToCheckout} className="flex-1 rounded-md bg-primary px-4 py-2 font-medium text-primary-foreground disabled:opacity-60">{checkoutLoading ? "Preparing checkout..." : "Continue to checkout in chat"}</button></div>
+            </div>
           </section>}
 
-          {view === "checkout" && <section><div className="mb-4 flex items-center gap-2"><button onClick={() => setView("cart")} aria-label="Back to cart" className="rounded p-2 hover:bg-gray-200"><ArrowLeft size={18} /></button><h1 className="text-lg font-semibold">Checkout</h1></div>
+          {view === "checkout" && <section className="max-w-2xl rounded-xl border border-gray-200 bg-white p-4 shadow-sm"><div className="mb-4 flex items-center justify-between"><h1 className="text-lg font-semibold">Complete your order</h1><button onClick={() => setView("chat")} className="rounded-md border px-3 py-2 text-sm">Back to chat</button></div>
             <div className="space-y-4 rounded-lg border bg-white p-4">{formFields.map((field) => <label key={field.key} className="block text-sm font-medium text-gray-700">{field.label}<input required={field.required} type={field.type || "text"} value={customer[field.key]} onChange={(event) => updateCustomer(field.key, event.target.value)} className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm outline-none focus:border-green-600" /></label>)}
               {isTicket ? <div className="space-y-3"><h2 className="font-medium">Attendee details</h2>{cart.map((line, lineIndex) => line.attendeeNames.map((name, attendeeIndex) => <label key={`${lineIndex}-${attendeeIndex}`} className="block text-sm text-gray-700">{line.item.name}, attendee {attendeeIndex + 1}<input value={name} onChange={(event) => setCart((previous) => previous.map((entry, index) => index === lineIndex ? { ...entry, attendeeNames: entry.attendeeNames.map((value, i) => i === attendeeIndex ? event.target.value : value) } : entry))} className="mt-1 w-full rounded-md border px-3 py-2" /></label>))}</div> : <>
                 <label className="block text-sm font-medium text-gray-700">Delivery method<select value={deliveryMethod} onChange={(event) => { setDeliveryMethod(event.target.value); setDeliveryRateId(""); setDeliveryOptions([]); setDeliveryOptionIndex(""); setFoodOrderKey(""); setPreviewPricing(null); }} className="mt-1 w-full rounded-md border px-3 py-2">{(vendor?.fulfillmentModes.length ? vendor.fulfillmentModes : ["vendor"]).map((mode) => <option key={mode} value={mode}>{mode === "vendor" ? "Vendor delivery" : mode === "pickup" ? "Store pickup" : mode === "gig" ? "GIG Logistics" : mode === "sendbox" ? "Sendbox" : mode === "relay" ? "Relay" : mode}</option>)}</select></label>
@@ -403,24 +453,11 @@ export function ChatWidget({ storeId }: { storeId: string }) {
             </div>
           </section>}
 
-          {view === "complete" && <section className="rounded-lg border bg-white p-8 text-center"><div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-green-100 text-green-700">✓</div><h1 className="text-lg font-semibold">Order submitted</h1><p className="mt-2 text-sm text-gray-600">Your order was sent to the store. Payment confirmation and order updates will follow through the store’s configured channels.</p><button onClick={() => setView("chat")} className="mt-5 rounded-md border px-4 py-2 text-sm">Back to chat</button></section>}
-
           <div ref={messagesEndRef} />
         </div>
       </main>
 
-      {view === "chat" && <div className="border-t border-gray-200 bg-white p-3 sm:p-4"><div className="mx-auto flex max-w-3xl items-center gap-2"><input type="text" value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => event.key === "Enter" && void handleSend()} placeholder="Ask about products or the store..." disabled={!vendor || Boolean(contextError)} className="min-w-0 flex-1 rounded-xl border border-gray-200 px-4 py-3 text-sm outline-none focus:border-primary" /><button onClick={() => void handleSend()} disabled={loading || !vendor || !input.trim()} title="Send message" aria-label="Send message" className="rounded-xl bg-primary p-3 text-primary-foreground disabled:opacity-50"><Send className="h-5 w-5" /></button></div></div>}
-
-      {selectedItem && <div className="fixed inset-0 z-20 flex items-end justify-center bg-black/40 p-0 sm:items-center sm:p-4" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setSelectedItem(null)}><div role="dialog" aria-modal="true" aria-labelledby="item-dialog-title" className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-xl bg-white p-5 sm:rounded-xl">
-        <div className="mb-4 flex items-center justify-between"><h2 id="item-dialog-title" className="font-semibold">{selectedItem.name}</h2><button onClick={() => setSelectedItem(null)} aria-label="Close" className="rounded p-2 hover:bg-gray-100"><X size={18} /></button></div>
-        {selectedItem.description && <p className="mb-4 text-sm text-gray-600">{selectedItem.description}</p>}
-        {isFood && <label className="mb-4 block text-sm font-medium">Choose an option<select value={selectedOptionId} onChange={(event) => setSelectedOptionId(event.target.value)} className="mt-1 w-full rounded border p-2"><option value="">Select</option>{selectedItem.options?.portions?.map((option) => <option key={option.id} value={option.id}>{option.name} · {money(option.price, vendor?.currency || "NGN")}</option>)}{selectedItem.options?.bundles?.map((option) => <option key={option.id} value={option.id}>{option.name} · {money(option.price, vendor?.currency || "NGN")}</option>)}{selectedItem.options?.servingPrices?.map((option) => <option key={option.servingType} value={option.servingType}>{option.servingType} · {money(option.price, vendor?.currency || "NGN")}</option>)}</select></label>}
-        {isTicket && <label className="mb-4 block text-sm font-medium">Ticket type<select value={selectedOptionId} onChange={(event) => setSelectedOptionId(event.target.value)} className="mt-1 w-full rounded border p-2"><option value="">Select ticket type</option>{selectedItem.options?.tickets?.filter((ticket) => ticket.remaining > 0).map((ticket) => <option key={ticket.id} value={ticket.id}>{ticket.name} · {money(ticket.price, vendor?.currency || "NGN")} · {ticket.remaining} left</option>)}</select></label>}
-        {!isFood && !isTicket && Array.isArray(selectedItem.options?.variants) && selectedItem.options.variants.length > 0 && <label className="mb-4 block text-sm font-medium">Product variant<select value={selectedItem.options.variants.indexOf(selectedVariant || {})} onChange={(event) => setSelectedVariant(selectedItem.options?.variants?.[Number(event.target.value)] || null)} className="mt-1 w-full rounded border p-2">{selectedItem.options.variants.map((variant, index) => { const label = Object.entries(variant).filter(([key, value]) => key !== "price" && value != null && typeof value !== "object").map(([key, value]) => `${key}: ${String(value)}`).join(" · "); return <option key={index} value={index}>{label || `Option ${index + 1}`}{variant.price != null ? ` · ${money(Number(variant.price), vendor?.currency || "NGN")}` : ""}</option>; })}</select></label>}
-        {isFood && selectedItem.options?.addOns?.map((group) => <fieldset key={group.name} className="mb-4"><legend className="mb-2 text-sm font-medium">{group.name}{group.required ? " (required)" : ""}</legend>{group.options.map((option) => <label key={option.id} className="flex items-center gap-2 py-1 text-sm"><input type={group.selection === "multiple" ? "checkbox" : "radio"} name={`${selectedItem.id}-${group.name}`} checked={(selectedAddOns[group.name] || []).includes(option.id)} onChange={() => setSelectedAddOns((previous) => ({ ...previous, [group.name]: group.selection === "multiple" ? (previous[group.name] || []).includes(option.id) ? previous[group.name].filter((id) => id !== option.id) : [...(previous[group.name] || []), option.id] : [option.id] }))} />{option.name}{option.price ? ` · ${money(option.price, vendor?.currency || "NGN")}` : ""}</label>)}</fieldset>)}
-        <label className="mb-4 block text-sm font-medium">Quantity<input type="number" min={1} max={20} value={quantity} onChange={(event) => setQuantity(Math.max(1, Math.min(20, Number(event.target.value) || 1)))} className="mt-1 w-full rounded border p-2" /></label>
-        <button onClick={addSelectedItem} disabled={Boolean(isFood && selectedItem.options?.addOns?.some((group) => group.required && !(selectedAddOns[group.name]?.length)))} className="w-full rounded-md bg-primary px-4 py-3 font-medium text-primary-foreground disabled:opacity-50">Add to cart</button>
-      </div></div>}
+      <div className="border-t border-gray-200 bg-white p-3 sm:p-4"><div className="mx-auto flex max-w-3xl items-center gap-2"><input type="text" value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => event.key === "Enter" && void handleSend()} placeholder="Ask a question, browse items, or type checkout..." disabled={!vendor || Boolean(contextError)} className="min-w-0 flex-1 rounded-xl border border-gray-200 px-4 py-3 text-sm outline-none focus:border-primary" /><button onClick={() => void handleSend()} disabled={loading || !vendor || !input.trim()} title="Send message" aria-label="Send message" className="rounded-xl bg-primary p-3 text-primary-foreground disabled:opacity-50"><Send className="h-5 w-5" /></button></div></div>
     </div>
   );
 }
