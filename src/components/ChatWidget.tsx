@@ -51,6 +51,10 @@ function isCatalogRequest(message: string) {
     || /\b(what do you sell|what(?:'s| is) available|what (?:products|items|menu|events) (?:do you have|are available))\b/i.test(text);
 }
 
+function isPaymentStatusRequest(message: string) {
+  return /\b(i\s+paid|payment\s+(?:status|confirmation|confirmed|made)|confirm\s+(?:my\s+)?payment|check\s+(?:my\s+)?payment|how\s+(?:do|can)\s+i\s+(?:confirm|check|know)|did\s+(?:my\s+)?payment|has\s+(?:my\s+)?payment|verify\s+(?:my\s+)?payment|order\s+(?:status|confirmed)|once\s+i\s+pay)\b/i.test(message);
+}
+
 function matchingCatalogItems(message: string, catalog: CatalogItem[]) {
   const normalizedMessage = message.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   return catalog.filter((item) => {
@@ -87,6 +91,8 @@ export function ChatWidget({ storeId }: { storeId: string }) {
   const [checkoutSessionId, setCheckoutSessionId] = useState("");
   const [checkoutError, setCheckoutError] = useState("");
   const [checkoutLoading, setCheckoutLoading] = useState(false);
+  const [latestPaymentReference, setLatestPaymentReference] = useState("");
+  const [checkingPaymentReference, setCheckingPaymentReference] = useState("");
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const businessType = vendor?.businessType || "";
   const isFood = /food|restaurant/i.test(businessType);
@@ -182,6 +188,35 @@ export function ChatWidget({ storeId }: { storeId: string }) {
     return () => { active = false; };
   }, [storeId, sessionId]);
 
+  const checkPaymentStatus = async (reference: string, messageId?: string) => {
+    if (!reference || !vendor || checkingPaymentReference) return;
+    setCheckingPaymentReference(reference);
+    try {
+      const response = await fetch(`/api/webchat/${encodeURIComponent(storeId)}/payment-status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reference }),
+        cache: "no-store",
+      });
+      const result = await response.json();
+      if (!response.ok || result.status !== "success") throw new Error(errorText(result, "Unable to check payment status"));
+      const data = result.data || {};
+      const rawStatus = String(data.payment_status || "pending").toLowerCase();
+      const paymentStatus = data.verified && data.fulfillment_status === "cancelled" ? "needs_support" : data.verified ? "confirmed" : ["failed", "abandoned", "cancelled"].includes(rawStatus) ? "failed" : "pending";
+      if (messageId) setMessages((previous) => previous.map((entry) => entry.id === messageId ? { ...entry, paymentStatus } : entry));
+      const reply = paymentStatus === "confirmed"
+        ? `Payment confirmed${data.order_number ? ` for order ${data.order_number}` : ""}. The store can now process your order.`
+        : paymentStatus === "needs_support"
+          ? "The payment provider confirms that your payment was received, but this ticket order is no longer active. Please contact the store with your payment reference so they can resolve it. Do not pay again."
+        : paymentStatus === "failed"
+          ? "The payment provider reports that this payment was not completed. Contact the store before trying again if you believe you were charged."
+          : "I haven’t received payment confirmation from the provider yet. If you just paid, wait a moment and check again. Please don’t pay a second time while this is pending.";
+      setMessages((previous) => [...previous, { id: `payment-status-${Date.now()}`, role: "assistant", content: reply, timestamp: Date.now(), vendorId: vendor.vendorId }]);
+    } catch (reason) {
+      setMessages((previous) => [...previous, { id: `payment-status-error-${Date.now()}`, role: "assistant", content: reason instanceof Error ? reason.message : "Could not check payment status. Please try again.", timestamp: Date.now(), vendorId: vendor.vendorId }]);
+    } finally { setCheckingPaymentReference(""); }
+  };
+
   const handleSend = async () => {
     const message = input.trim();
     if (!message || !vendor || loading) return;
@@ -190,6 +225,11 @@ export function ChatWidget({ storeId }: { storeId: string }) {
     try {
       if (isCatalogRequest(message)) {
         showCatalog();
+        return;
+      }
+      if (isPaymentStatusRequest(message)) {
+        if (latestPaymentReference) await checkPaymentStatus(latestPaymentReference);
+        else setMessages((previous) => [...previous, { id: `payment-status-missing-${Date.now()}`, role: "assistant", content: "I can check the latest payment made in this chat, but I don’t have a payment reference here yet. Use the payment-status button on your order message, or contact the store with your payment receipt.", timestamp: Date.now(), vendorId: vendor.vendorId }]);
         return;
       }
       if (/^(cart|show cart|view cart|order summary)$/i.test(message)) { showCart(); return; }
@@ -368,6 +408,7 @@ export function ChatWidget({ storeId }: { storeId: string }) {
       const data = result.data || {};
       const paymentUrl = data.payment?.authorization_url || data.transaction?.meta_data?.authorization_url || data.payment_url || data.authorization_url;
       const order = data.order || data;
+      const paymentReference = String(data.payment?.reference || data.transaction?.reference || data.reference || order.payment_reference || "");
       const noPaymentDue = Number(order.order_total ?? order.total_amount ?? data.total_amount ?? 0) === 0 || order.payment_status === "free";
       const orderLabel = order.order_number ? ` ${order.order_number}` : "";
       const message = paymentUrl
@@ -375,7 +416,9 @@ export function ChatWidget({ storeId }: { storeId: string }) {
         : noPaymentDue
           ? `Your order${orderLabel} has been placed. No payment is due.`
           : `Your order${orderLabel} was created, but the payment provider did not return a checkout link. Please contact the store before retrying so you do not create a duplicate order.`;
-      setMessages((previous) => [...previous, { id: `order-${Date.now()}`, role: "assistant", content: message, timestamp: Date.now(), vendorId: vendor.vendorId, ...(paymentUrl ? { paymentUrl, paymentProvider: paymentMethods.find((method) => method.id === paymentMethod)?.name || paymentMethod } : {}), actions: [{ id: "catalog", label: "Browse more items" }] }]);
+      const orderMessageId = `order-${Date.now()}`;
+      setLatestPaymentReference(paymentUrl ? paymentReference : "");
+      setMessages((previous) => [...previous, { id: orderMessageId, role: "assistant", content: message, timestamp: Date.now(), vendorId: vendor.vendorId, ...(paymentUrl ? { paymentUrl, paymentProvider: paymentMethods.find((method) => method.id === paymentMethod)?.name || paymentMethod } : {}), ...(paymentUrl && paymentReference ? { paymentReference, paymentStatus: "pending" as const } : {}), actions: [{ id: "catalog", label: "Browse more items" }] }]);
       setCart([]); setCartVisible(false); setCheckoutSessionId(""); setView("chat");
     } catch (reason) { setCheckoutError(reason instanceof Error ? reason.message : "Order could not be created. Check the details and try again."); }
     finally { setCheckoutLoading(false); }
@@ -414,6 +457,7 @@ export function ChatWidget({ storeId }: { storeId: string }) {
               </article>)}</div> : null}
               {msg.sources?.length ? <div className="mt-3 border-t border-gray-100 pt-2"><p className="mb-1 text-[10px] font-medium text-gray-500">Sources</p><ul className="space-y-1">{msg.sources.map((source) => <li key={source.url}><a href={source.url} target="_blank" rel="noreferrer" className="text-xs text-primary underline">{source.title}</a></li>)}</ul></div> : null}
               {msg.paymentUrl && <a href={msg.paymentUrl} target="_blank" rel="noreferrer" className="mt-3 flex w-full items-center justify-center rounded-md bg-primary px-4 py-3 font-semibold text-primary-foreground">Pay securely with {msg.paymentProvider || "payment provider"}</a>}
+              {msg.paymentReference && <button type="button" onClick={() => void checkPaymentStatus(msg.paymentReference!, msg.id)} disabled={checkingPaymentReference === msg.paymentReference || msg.paymentStatus === "confirmed" || msg.paymentStatus === "needs_support"} className="mt-2 flex w-full items-center justify-center rounded-md border border-primary px-4 py-3 text-sm font-semibold text-primary disabled:opacity-60">{checkingPaymentReference === msg.paymentReference ? "Checking payment..." : msg.paymentStatus === "confirmed" ? "Payment confirmed" : msg.paymentStatus === "needs_support" ? "Payment received · Contact store" : "I’ve paid · Check payment status"}</button>}
               {msg.actions?.length ? <div className="mt-3 flex flex-wrap gap-2">{msg.actions.map((action) => <button key={action.id} onClick={() => action.id === "catalog" ? showCatalog() : action.id === "cart" ? showCart() : void beginCheckout()} className="rounded-md border border-primary px-3 py-2 text-xs font-semibold text-primary hover:bg-primary/5">{action.label}</button>)}</div> : null}
               <div className={`mt-2 text-[10px] ${msg.role === "user" ? "text-primary-foreground/70" : "text-gray-400"}`}>{formatTime(msg.timestamp)}</div>
             </div></div>)}

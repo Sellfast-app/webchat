@@ -11,6 +11,7 @@ async function proxy(request: Request, context: { params: Promise<{ storeId: str
     context: { path: `webchat/${encodeURIComponent(storeId)}/context` },
     messages: { path: `webchat/${encodeURIComponent(storeId)}/messages` },
     events: { path: `webchat/${encodeURIComponent(storeId)}/events` },
+    "payment-status": { path: `webchat/${encodeURIComponent(storeId)}/payment-status` },
     "payment-methods": { path: `v2/payment-methods/stores/${encodeURIComponent(storeId)}` },
     "retail-quote": { path: "orders/quote", requiresSecret: true },
     "retail-order": { path: "orders/create", requiresSecret: true },

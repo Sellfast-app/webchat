@@ -10,6 +10,8 @@ export interface ChatMessage {
   actions?: Array<{ id: "catalog" | "cart" | "checkout"; label: string }>;
   paymentUrl?: string;
   paymentProvider?: string;
+  paymentReference?: string;
+  paymentStatus?: "pending" | "confirmed" | "failed" | "needs_support";
 }
 
 export interface VendorContext {
