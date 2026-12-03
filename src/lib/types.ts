@@ -6,6 +6,7 @@ export interface ChatMessage {
   vendorId: string;
   imageUrl?: string;
   sources?: Array<{ title: string; url: string }>;
+  catalogItems?: CatalogItem[];
 }
 
 export interface VendorContext {

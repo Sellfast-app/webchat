@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Loader2, MessageCircle, Minus, Plus, Send, ShoppingBag, X } from "lucide-react";
+import { ArrowLeft, Image as ImageIcon, Loader2, MessageCircle, Minus, Plus, Send, ShoppingBag, X } from "lucide-react";
 import { CatalogItem, ChatMessage, VendorContext } from "@/lib/types";
 
 type CartLine = {
@@ -34,6 +34,29 @@ function fullNameParts(name: string) {
 
 function errorText(result: any, fallback: string) {
   return typeof result?.message === "string" ? result.message : fallback;
+}
+
+function cleanAssistantText(value: string) {
+  return value
+    .replace(/\*\*(.*?)\*\*/g, "$1")
+    .replace(/^\s*\*\s+/gm, "• ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function isCatalogRequest(message: string) {
+  const text = message.trim();
+  return /^(catalog|menu|events|products|browse items|show items)[?!.,\s]*$/i.test(text)
+    || /\b(show|browse|see|view|list)\b.*\b(catalog|menu|events|products|items)\b/i.test(text)
+    || /\b(what do you sell|what(?:'s| is) available|what (?:products|items|menu|events) (?:do you have|are available))\b/i.test(text);
+}
+
+function matchingCatalogItems(message: string, catalog: CatalogItem[]) {
+  const normalizedMessage = message.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  return catalog.filter((item) => {
+    const normalizedName = item.name.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    return normalizedName.length > 2 && normalizedMessage.includes(normalizedName);
+  });
 }
 
 export function ChatWidget({ storeId }: { storeId: string }) {
@@ -69,6 +92,20 @@ export function ChatWidget({ storeId }: { storeId: string }) {
   const isTicket = /ticket/i.test(businessType);
   const cartCount = cart.reduce((sum, line) => sum + line.quantity, 0);
   const catalog = vendor?.catalog || [];
+  const catalogPrice = (item: CatalogItem) => {
+    const optionPrices = isTicket
+      ? item.options?.tickets?.filter((ticket) => ticket.remaining > 0).map((ticket) => Number(ticket.price))
+      : isFood
+        ? [...(item.options?.portions || []), ...(item.options?.bundles || []), ...(item.options?.servingPrices || []).map((entry) => ({ price: entry.price }))].map((entry) => Number(entry.price))
+        : item.options?.variants?.map((variant) => Number(variant.price)).filter(Number.isFinite);
+    const prices = (optionPrices || []).filter((price) => Number.isFinite(price) && price >= 0);
+    if (prices.length) {
+      const lowest = Math.min(...prices);
+      const highest = Math.max(...prices);
+      return lowest === highest ? money(lowest, vendor?.currency || "NGN") : `From ${money(lowest, vendor?.currency || "NGN")}`;
+    }
+    return Number.isFinite(Number(item.price)) ? money(Number(item.price), vendor?.currency || "NGN") : "View options";
+  };
   const subtotal = useMemo(() => cart.reduce((sum, line) => {
     const options = line.item.options;
     let unit = Number(line.variant?.price ?? line.item.price ?? 0);
@@ -128,11 +165,21 @@ export function ChatWidget({ storeId }: { storeId: string }) {
     setMessages((prev) => [...prev, { id: Date.now().toString(), role: "user", content: message, timestamp: Date.now(), vendorId: vendor.vendorId }]);
     setInput(""); setLoading(true);
     try {
+      if (isCatalogRequest(message)) {
+        const availableItems = catalog.filter((item) => !isTicket || (item.options?.tickets || []).some((ticket) => ticket.remaining > 0));
+        setMessages((prev) => [...prev, {
+          id: (Date.now() + 1).toString(), role: "assistant",
+          content: availableItems.length ? `Here’s what ${vendor.vendorName} currently has available. Choose an item to see its options and add it to your cart.` : "There are no items available in the store right now.",
+          timestamp: Date.now() + 1, vendorId: vendor.vendorId, catalogItems: availableItems,
+        }]);
+        return;
+      }
       const history = messages.map(({ role, content }) => ({ role, content }));
       const res = await fetch(`/api/webchat/${encodeURIComponent(storeId)}/messages`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message, sessionId, history }) });
       const data = await res.json();
       if (!res.ok) throw new Error(errorText(data, "The assistant is temporarily unavailable."));
-      setMessages((prev) => [...prev, { id: (Date.now() + 1).toString(), role: "assistant", content: data.data?.reply || "Sorry, I could not process your request.", timestamp: Date.now() + 1, vendorId: vendor.vendorId, sources: Array.isArray(data.data?.sources) ? data.data.sources : [] }]);
+      const relatedItems = matchingCatalogItems(message, catalog).filter((item) => !isTicket || (item.options?.tickets || []).some((ticket) => ticket.remaining > 0));
+      setMessages((prev) => [...prev, { id: (Date.now() + 1).toString(), role: "assistant", content: cleanAssistantText(data.data?.reply || "Sorry, I could not process your request."), timestamp: Date.now() + 1, vendorId: vendor.vendorId, sources: Array.isArray(data.data?.sources) ? data.data.sources : [], ...(relatedItems.length ? { catalogItems: relatedItems } : {}) }]);
     } catch (reason) {
       setMessages((prev) => [...prev, { id: (Date.now() + 1).toString(), role: "assistant", content: reason instanceof Error ? reason.message : "Sorry, I'm having trouble connecting. Please try again.", timestamp: Date.now() + 1, vendorId: vendor.vendorId }]);
     } finally { setLoading(false); }
@@ -321,8 +368,12 @@ export function ChatWidget({ storeId }: { storeId: string }) {
           {contextError && <p role="alert" className="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{contextError}</p>}
 
           {view === "chat" && <>
-            {messages.map((msg) => <div key={msg.id} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}><div className={`max-w-[85%] rounded-xl px-4 py-3 text-sm shadow-sm ${msg.role === "user" ? "bg-primary text-primary-foreground" : "bg-white text-gray-900"}`}>
+            {messages.map((msg) => <div key={msg.id} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}><div className={`${msg.catalogItems ? "w-full" : "max-w-[85%]"} rounded-xl px-4 py-3 text-sm shadow-sm ${msg.role === "user" ? "bg-primary text-primary-foreground" : "bg-white text-gray-900"}`}>
               {msg.content !== "[image]" && <span className="whitespace-pre-wrap">{msg.content}</span>}
+              {msg.catalogItems?.length ? <div className="mt-3 grid gap-3 sm:grid-cols-2">{msg.catalogItems.map((item) => <article key={item.id} className="overflow-hidden rounded-lg border border-gray-200 bg-white">
+                {item.image ? <img src={item.image} alt={item.name} loading="lazy" className="h-36 w-full object-cover" /> : <div className="flex h-28 items-center justify-center bg-gray-100 text-gray-400"><ImageIcon size={28} aria-hidden="true" /></div>}
+                <div className="p-3"><h3 className="font-semibold text-gray-900">{item.name}</h3>{item.description && <p className="mt-1 line-clamp-2 text-xs text-gray-600">{item.description}</p>}<p className="mt-2 font-semibold text-gray-900">{catalogPrice(item)}</p><button onClick={() => { openItem(item); setView("chat"); }} className="mt-3 w-full rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground">{isTicket ? "Choose tickets" : isFood || item.options?.variants?.length ? "Choose options" : "Add to cart"}</button></div>
+              </article>)}</div> : null}
               {msg.sources?.length ? <div className="mt-3 border-t border-gray-100 pt-2"><p className="mb-1 text-[10px] font-medium text-gray-500">Sources</p><ul className="space-y-1">{msg.sources.map((source) => <li key={source.url}><a href={source.url} target="_blank" rel="noreferrer" className="text-xs text-primary underline">{source.title}</a></li>)}</ul></div> : null}
               <div className={`mt-2 text-[10px] ${msg.role === "user" ? "text-primary-foreground/70" : "text-gray-400"}`}>{formatTime(msg.timestamp)}</div>
             </div></div>)}
@@ -345,7 +396,7 @@ export function ChatWidget({ storeId }: { storeId: string }) {
                 {deliveryMethod === "vendor" && Boolean(vendor?.vendorDeliveryRates.length) && <label className="block text-sm font-medium text-gray-700">Delivery area<select value={deliveryRateId} onChange={(event) => { setDeliveryRateId(event.target.value); setPreviewPricing(null); }} className="mt-1 w-full rounded-md border px-3 py-2"><option value="">Select delivery area</option>{vendor?.vendorDeliveryRates.map((rate) => <option key={rate.id} value={rate.id}>{rate.location} · {money(Number(rate.rate), vendor.currency)}</option>)}</select></label>}
                 {needsCheckoutPreview && <div className="space-y-2"><button type="button" onClick={() => void getDeliveryQuote()} disabled={quoteLoading || (deliveryMethod === "vendor" && Boolean(vendor?.vendorDeliveryRates.length) && !deliveryRateId)} className="rounded-md border px-3 py-2 text-sm font-medium disabled:opacity-50">{quoteLoading ? "Calculating..." : previewPricing ? needsCourierQuote ? "Refresh delivery rates and total" : "Refresh total" : needsCourierQuote ? "Get delivery rates and total" : "Calculate total"}</button>{needsCourierQuote && deliveryOptions.length > 1 && <label className="block text-sm font-medium text-gray-700">Choose delivery rate<select value={deliveryOptionIndex} onChange={(event) => setDeliveryOptionIndex(event.target.value)} className="mt-1 w-full rounded-md border px-3 py-2">{deliveryOptions.map((option, index) => <option key={`${option.rate_card_id || option.service_code || index}`} value={index}>{option.name || option.service_code || `Option ${index + 1}`} · {money(Number(option.fee || 0), vendor?.currency || "NGN")}</option>)}</select></label>}{needsCourierQuote && deliveryOptions.length === 1 && <p className="text-sm text-gray-600">{deliveryOptions[0].name || "Delivery"}: {money(Number(deliveryOptions[0].fee || 0), vendor?.currency || "NGN")}</p>}</div>}
               </>}
-              {(!isTicket || ticketNeedsPayment) && <label className="block text-sm font-medium text-gray-700">Payment method<select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)} className="mt-1 w-full rounded-md border px-3 py-2"><option value="">Select payment method</option>{paymentMethods.map((method) => <option key={method.id} value={method.id}>{method.label || method.name || method.id}</option>)}</select></label>}
+              {(!isTicket || ticketNeedsPayment) && <fieldset className="space-y-2"><legend className="text-sm font-medium text-gray-700">Choose payment method</legend>{paymentMethods.length ? <div className="grid grid-cols-2 gap-2">{paymentMethods.map((method) => <button key={method.id} type="button" aria-pressed={paymentMethod === method.id} onClick={() => setPaymentMethod(method.id)} className={`min-h-12 rounded-md border px-3 py-2 text-sm font-semibold transition-colors ${paymentMethod === method.id ? "border-primary bg-primary/10 text-gray-900 ring-1 ring-primary" : "border-gray-300 bg-white text-gray-700 hover:border-primary"}`}>{method.label || method.name || method.id}</button>)}</div> : <p className="rounded-md bg-amber-50 p-3 text-sm text-amber-800">This store has no payment method enabled right now. Contact the store to arrange payment before placing an order.</p>}</fieldset>}
               <div className="space-y-1 border-t pt-3 text-sm"><div className="flex justify-between"><span>Items</span><span>{money(subtotal, vendor?.currency || "NGN")}</span></div>{previewPricing && <div className="flex justify-between"><span>Swiftree platform fee</span><span>{money(Number(previewPricing.platform_fee || 0), vendor?.currency || "NGN")}</span></div>}{previewPricing && <div className="flex justify-between"><span>Delivery</span><span>{deliveryFeeEstimate ? money(deliveryFeeEstimate, vendor?.currency || "NGN") : "Free"}</span></div>}<div className="flex justify-between border-t pt-2 font-semibold"><span>{previewPricing ? "Estimated total" : isTicket ? "Ticket subtotal" : "Estimated subtotal"}</span><span>{money(previewPricing ? Number(previewPricing.total_before_delivery || subtotal) + deliveryFeeEstimate : subtotal, vendor?.currency || "NGN")}</span></div></div>
               {checkoutError && <p role="alert" className="rounded bg-red-50 p-3 text-sm text-red-700">{checkoutError}</p>}
               <button disabled={checkoutLoading || ((!isTicket || ticketNeedsPayment) && !paymentMethod) || (deliveryMethod === "vendor" && Boolean(vendor?.vendorDeliveryRates.length) && !deliveryRateId) || (needsCheckoutPreview && !previewPricing) || (needsCourierQuote && (!selectedDeliveryOption || (isFood && !foodOrderKey)))} onClick={() => void placeOrder()} className="w-full rounded-md bg-primary px-4 py-3 font-medium text-primary-foreground disabled:opacity-60">{checkoutLoading ? "Placing order..." : "Place order"}</button>
