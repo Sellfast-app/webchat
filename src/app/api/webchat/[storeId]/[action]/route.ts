@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 
-const API_BASE = (process.env.API_BASE_URL || process.env.NEXT_PUBLIC_API_BASE_URL)?.trim().replace(/\/+$/, "");
+const API_BASE = process.env.API_BASE_URL?.trim().replace(/\/+$/, "");
 const INTERNAL_SECRET = process.env.SWIFTREE_INTERNAL_SECRET;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -28,7 +28,10 @@ async function proxy(request: Request, context: { params: Promise<{ storeId: str
     if (method === "POST") {
       const parsed = await request.json().catch(() => null);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return NextResponse.json({ message: "Invalid request body" }, { status: 400 });
-      if (action !== "events" && String(parsed.store_id || "") !== storeId) return NextResponse.json({ message: "Store id does not match this checkout" }, { status: 400 });
+      // The route is scoped to one store, so use its ID as the source of truth.
+      // This avoids stale/mismatched client payload IDs while the API still
+      // validates that each submitted product or event belongs to this store.
+      if (action !== "events") parsed.store_id = storeId;
       if (["retail-order", "food-order", "ticket-order"].includes(action)) {
         parsed.sales_channel = "web_chat";
         parsed.sales_source = "web_chat";
