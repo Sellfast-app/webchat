@@ -94,6 +94,7 @@ export function ChatWidget({ storeId }: { storeId: string }) {
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [latestPaymentReference, setLatestPaymentReference] = useState("");
   const [checkingPaymentReference, setCheckingPaymentReference] = useState("");
+  const receiptPollAttempts = useRef(new Map<string, number>());
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const businessType = vendor?.businessType || "";
   const isFood = /food|restaurant/i.test(businessType);
@@ -233,8 +234,9 @@ export function ChatWidget({ storeId }: { storeId: string }) {
     }
   };
 
-  const checkPaymentStatus = async (reference: string, messageId?: string) => {
+  const checkPaymentStatus = async (reference: string, messageId?: string, automaticReceiptPoll = false) => {
     if (!reference || !vendor || checkingPaymentReference) return;
+    const linkedMessageId = messageId || [...messages].reverse().find((entry) => entry.paymentReference === reference)?.id;
     setCheckingPaymentReference(reference);
     try {
       const response = await fetch(`/api/webchat/${encodeURIComponent(storeId)}/payment-status`, {
@@ -248,15 +250,25 @@ export function ChatWidget({ storeId }: { storeId: string }) {
       const data = result.data || {};
       const rawStatus = String(data.payment_status || "pending").toLowerCase();
       const paymentStatus = data.verified && data.fulfillment_status === "cancelled" ? "needs_support" : data.verified ? "confirmed" : ["failed", "abandoned", "cancelled"].includes(rawStatus) ? "failed" : "pending";
-      if (messageId) setMessages((previous) => previous.map((entry) => entry.id === messageId ? { ...entry, paymentStatus } : entry));
+      const receiptUrl = typeof data.receipt_url === "string" ? data.receipt_url : undefined;
+      const receiptPending = Boolean(data.receipt_pending);
+      if (linkedMessageId) setMessages((previous) => previous.map((entry) => entry.id === linkedMessageId ? { ...entry, paymentStatus, ...(receiptUrl ? { receiptUrl } : {}), receiptPending } : entry));
+      if (receiptUrl || !receiptPending) receiptPollAttempts.current.delete(reference);
+      else if (receiptPending) {
+        const attempts = receiptPollAttempts.current.get(reference) || 0;
+        if (attempts < 6) {
+          receiptPollAttempts.current.set(reference, attempts + 1);
+          window.setTimeout(() => void checkPaymentStatus(reference, linkedMessageId, true), 2000);
+        }
+      }
       const reply = paymentStatus === "confirmed"
-        ? `Payment confirmed${data.order_number ? ` for order ${data.order_number}` : ""}. The store can now process your order.`
+        ? `Payment confirmed${data.order_number ? ` for order ${data.order_number}` : ""}.${receiptPending ? " Your receipt is being prepared and will appear here shortly." : " The store can now process your order."}`
         : paymentStatus === "needs_support"
           ? "The payment provider confirms that your payment was received, but this ticket order is no longer active. Please contact the store with your payment reference so they can resolve it. Do not pay again."
         : paymentStatus === "failed"
           ? "The payment provider reports that this payment was not completed. Contact the store before trying again if you believe you were charged."
           : "I haven’t received payment confirmation from the provider yet. If you just paid, wait a moment and check again. Please don’t pay a second time while this is pending.";
-      setMessages((previous) => [...previous, { id: `payment-status-${Date.now()}`, role: "assistant", content: reply, timestamp: Date.now(), vendorId: vendor.vendorId }]);
+      if (!automaticReceiptPoll) setMessages((previous) => [...previous, { id: `payment-status-${Date.now()}`, role: "assistant", content: reply, timestamp: Date.now(), vendorId: vendor.vendorId }]);
     } catch (reason) {
       setMessages((previous) => [...previous, { id: `payment-status-error-${Date.now()}`, role: "assistant", content: reason instanceof Error ? reason.message : "Could not check payment status. Please try again.", timestamp: Date.now(), vendorId: vendor.vendorId }]);
     } finally { setCheckingPaymentReference(""); }
@@ -509,7 +521,9 @@ export function ChatWidget({ storeId }: { storeId: string }) {
               </article>)}</div> : null}
               {msg.sources?.length ? <div className="mt-3 border-t border-gray-100 pt-2"><p className="mb-1 text-[10px] font-medium text-gray-500">Sources</p><ul className="space-y-1">{msg.sources.map((source) => <li key={source.url}><a href={source.url} target="_blank" rel="noreferrer" className="text-xs text-primary underline">{source.title}</a></li>)}</ul></div> : null}
               {msg.paymentUrl && <a href={msg.paymentUrl} target="_blank" rel="noreferrer" className="mt-3 flex w-full items-center justify-center rounded-md bg-primary px-4 py-3 font-semibold text-primary-foreground">Pay securely with {msg.paymentProvider || "payment provider"}</a>}
-              {msg.paymentReference && <button type="button" onClick={() => void checkPaymentStatus(msg.paymentReference!, msg.id)} disabled={checkingPaymentReference === msg.paymentReference || msg.paymentStatus === "confirmed" || msg.paymentStatus === "needs_support"} className="mt-2 flex w-full items-center justify-center rounded-md border border-primary px-4 py-3 text-sm font-semibold text-primary disabled:opacity-60">{checkingPaymentReference === msg.paymentReference ? "Checking payment..." : msg.paymentStatus === "confirmed" ? "Payment confirmed" : msg.paymentStatus === "needs_support" ? "Payment received · Contact store" : "I’ve paid · Check payment status"}</button>}
+              {msg.paymentReference && <button type="button" onClick={() => void checkPaymentStatus(msg.paymentReference!, msg.id)} disabled={checkingPaymentReference === msg.paymentReference || (msg.paymentStatus === "confirmed" && !msg.receiptPending) || msg.paymentStatus === "needs_support"} className="mt-2 flex w-full items-center justify-center rounded-md border border-primary px-4 py-3 text-sm font-semibold text-primary disabled:opacity-60">{checkingPaymentReference === msg.paymentReference ? "Checking payment..." : msg.paymentStatus === "confirmed" ? msg.receiptPending ? "Refresh receipt" : "Payment confirmed" : msg.paymentStatus === "needs_support" ? "Payment received · Contact store" : "I’ve paid · Check payment status"}</button>}
+              {msg.receiptUrl && <a href={msg.receiptUrl} target="_blank" rel="noreferrer" className="mt-2 flex w-full items-center justify-center rounded-md bg-primary px-4 py-3 text-sm font-semibold text-primary-foreground">Download receipt (PDF)</a>}
+              {msg.receiptPending && !msg.receiptUrl && <p className="mt-2 text-xs text-gray-500">Preparing your receipt…</p>}
               {msg.actions?.length ? <div className="mt-3 flex flex-wrap gap-2">{msg.actions.map((action) => <button key={action.id} onClick={() => action.id === "catalog" ? showCatalog() : action.id === "cart" ? showCart() : void beginCheckout()} className="rounded-md border border-primary px-3 py-2 text-xs font-semibold text-primary hover:bg-primary/5">{action.label}</button>)}</div> : null}
               <div className={`mt-2 text-[10px] ${msg.role === "user" ? "text-primary-foreground/70" : "text-gray-400"}`}>{formatTime(msg.timestamp)}</div>
             </div></div>)}

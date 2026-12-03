@@ -12,6 +12,8 @@ export interface ChatMessage {
   paymentProvider?: string;
   paymentReference?: string;
   paymentStatus?: "pending" | "confirmed" | "failed" | "needs_support";
+  receiptUrl?: string;
+  receiptPending?: boolean;
 }
 
 export interface VendorContext {
