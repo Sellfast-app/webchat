@@ -4,6 +4,9 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "Swiftree Webchat",
   description: "AI-powered chat widget for Swiftree vendors",
+  icons: {
+    icon: "/favicon.ico",
+  },
 };
 
 export default function RootLayout({
